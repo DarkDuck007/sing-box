@@ -2,6 +2,7 @@ package constant
 
 const (
 	TypeTun                = "tun"
+	TypeMinervaJail        = "minerva-jail"
 	TypeRedirect           = "redirect"
 	TypeTProxy             = "tproxy"
 	TypeDirect             = "direct"
@@ -57,6 +58,8 @@ func ProxyDisplayName(proxyType string) string {
 	switch proxyType {
 	case TypeTun:
 		return "TUN"
+	case TypeMinervaJail:
+		return "Minerva jail"
 	case TypeRedirect:
 		return "Redirect"
 	case TypeTProxy:

@@ -1,0 +1,118 @@
+package minervajail
+
+import (
+	"net"
+	"net/netip"
+	"os"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func validHello() hello {
+	return hello{Version: 1, JailID: "claude", Tun: "minerva0", MTU: 1500,
+		Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}, DNS: []netip.Addr{netip.MustParseAddr("172.19.0.2")}}
+}
+
+func TestHelloValidation(t *testing.T) {
+	if err := (&hello{}).validate(); err == nil {
+		t.Error("empty hello accepted")
+	}
+	m := validHello()
+	if err := m.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*hello){
+		"version": func(m *hello) { m.Version = 2 },
+		"jail id": func(m *hello) { m.JailID = "../x" },
+		"tun":     func(m *hello) { m.Tun = "eth0;" },
+		"mtu":     func(m *hello) { m.MTU = 100 },
+		"address": func(m *hello) { m.Address = nil },
+	} {
+		m := validHello()
+		mutate(&m)
+		if m.validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func socketPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := func(fd int) *net.UnixConn {
+		f := os.NewFile(uintptr(fd), "pair")
+		defer f.Close()
+		c, err := net.FileConn(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.(*net.UnixConn)
+	}
+	return conn(fds[0]), conn(fds[1])
+}
+
+func TestReadHelloTakesExactlyOneFd(t *testing.T) {
+	a, b := socketPair(t)
+	defer a.Close()
+	defer b.Close()
+	cred, err := peerCredentials(b)
+	if err != nil || cred.uid != uint32(os.Getuid()) || cred.pid != int32(os.Getpid()) {
+		t.Fatalf("peer credentials %+v, %v", cred, err)
+	}
+	r, w, _ := os.Pipe()
+	defer r.Close()
+	defer w.Close()
+	line := []byte(`{"v":1,"jail_id":"claude","tun":"minerva0","mtu":1500,"address":["172.19.0.1/30"],"dns":["172.19.0.2"]}` + "\n")
+	if _, _, err := a.WriteMsgUnix(line, unix.UnixRights(int(r.Fd())), nil); err != nil {
+		t.Fatal(err)
+	}
+	var m hello
+	fd, err := readHello(b, &m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unix.Close(fd)
+	if m.JailID != "claude" || m.validate() != nil {
+		t.Fatalf("hello %+v", m)
+	}
+	// No fd, or two: refused, and nothing leaks.
+	if _, err := a.Write(line); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHello(b, &m); err == nil {
+		t.Error("hello without an fd accepted")
+	}
+	if _, _, err := a.WriteMsgUnix(line, unix.UnixRights(int(r.Fd()), int(w.Fd())), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHello(b, &m); err == nil {
+		t.Error("hello with two fds accepted")
+	}
+	// Unknown fields are refused.
+	if _, _, err := a.WriteMsgUnix([]byte(`{"v":1,"surprise":true}`+"\n"), unix.UnixRights(int(r.Fd())), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHello(b, &m); err == nil {
+		t.Error("unknown field accepted")
+	}
+}
+
+func TestPidfdSeesExit(t *testing.T) {
+	var attr os.ProcAttr
+	p, err := os.StartProcess("/bin/true", []string{"true"}, &attr)
+	if err != nil {
+		t.Skip(err)
+	}
+	f, err := openPidfd(int32(p.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := waitPidfd(f); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = p.Wait()
+}
