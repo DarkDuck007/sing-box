@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -28,6 +30,13 @@ const (
 	pathProc = "/proc"
 
 	processPathsAllUsers = ^uint32(0)
+
+	// MozVpn: a full scan reads every fd of every process. On a desktop that is tens of thousands of readlinks
+	// (one virtiofsd alone holds ~50k fds) and ~0.2 s of CPU, and it ran for every new connection and DNS query,
+	// concurrently, pinning sing-box at 100% CPU. Processes that recently owned a socket are checked first,
+	// and only processes with few fds are remembered, so a hot check stays cheap.
+	hotProcessLimit  = 16
+	hotProcessMaxFds = 4096
 )
 
 var _ Searcher = (*linuxSearcher)(nil)
@@ -37,10 +46,16 @@ type linuxSearcher struct {
 	packageManager   tun.PackageManager
 	diagConns        [4]*socketDiagConn
 	processPathCache *freelru.Cache[uint32, *uidProcessPaths]
+
+	hotAccess    sync.Mutex
+	hotProcesses []int
+	scanAccess   sync.Mutex
 }
 
 type uidProcessPaths struct {
-	entries map[uint32][]string
+	entries  map[uint32][]string
+	owners   map[uint32]int
+	fdCounts map[int]int
 }
 
 func NewSearcher(config Config) (Searcher, error) {
@@ -65,6 +80,9 @@ func NewSearcher(config Config) (Searcher, error) {
 
 func (s *linuxSearcher) ResetCache() {
 	s.processPathCache.Purge()
+	s.hotAccess.Lock()
+	s.hotProcesses = nil
+	s.hotAccess.Unlock()
 }
 
 func (s *linuxSearcher) Close() error {
@@ -138,6 +156,13 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 // only appears under a scan of all users. On Android, netd chowns the DNS
 // sockets it opens on behalf of an app to the app's uid.
 func (s *linuxSearcher) findProcessPaths(targetInode, uid uint32) ([]string, error) {
+	if processPath, found := s.findInHotProcesses(targetInode); found {
+		return []string{processPath}, nil
+	}
+	// One full scan at a time: lookups that queue up behind it usually find their socket in the map it just built,
+	// instead of every new connection burning a core on its own scan.
+	s.scanAccess.Lock()
+	defer s.scanAccess.Unlock()
 	scanUIDs := []uint32{uid}
 	if !C.IsAndroid {
 		scanUIDs = append(scanUIDs, processPathsAllUsers)
@@ -145,6 +170,7 @@ func (s *linuxSearcher) findProcessPaths(targetInode, uid uint32) ([]string, err
 	for _, scanUID := range scanUIDs {
 		if cached, ok := s.processPathCache.Get(scanUID); ok {
 			if processPaths, found := cached.entries[targetInode]; found {
+				s.rememberOwner(cached, targetInode)
 				return processPaths, nil
 			}
 		}
@@ -152,22 +178,106 @@ func (s *linuxSearcher) findProcessPaths(targetInode, uid uint32) ([]string, err
 		if err != nil {
 			return nil, err
 		}
-		s.processPathCache.Add(scanUID, &uidProcessPaths{entries: processPaths})
-		inodePaths, found := processPaths[targetInode]
+		s.processPathCache.Add(scanUID, processPaths)
+		inodePaths, found := processPaths.entries[targetInode]
 		if found {
+			s.rememberOwner(processPaths, targetInode)
 			return inodePaths, nil
 		}
 	}
 	return nil, E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
 }
 
-func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
+// findInHotProcesses checks only the processes that recently owned a socket, stopping at the first match.
+// A socket shared by several processes reports just this owner here; a full scan reports all of them.
+func (s *linuxSearcher) findInHotProcesses(targetInode uint32) (string, bool) {
+	s.hotAccess.Lock()
+	pids := slices.Clone(s.hotProcesses)
+	s.hotAccess.Unlock()
+	if len(pids) == 0 {
+		return "", false
+	}
+	buffer := make([]byte, syscall.PathMax)
+	for _, pid := range pids {
+		processPath := filepath.Join(pathProc, strconv.Itoa(pid))
+		fdPath := filepath.Join(processPath, "fd")
+		fdNames, err := readDirNames(fdPath)
+		if err != nil {
+			if isIgnorableProcError(err) {
+				s.forgetHotProcess(pid)
+			}
+			continue
+		}
+		for _, fdName := range fdNames {
+			n, err := syscall.Readlink(filepath.Join(fdPath, fdName), buffer)
+			if err != nil {
+				continue
+			}
+			inode, ok := parseSocketInode(buffer[:n])
+			if !ok || inode != targetInode {
+				continue
+			}
+			exePath, err := os.Readlink(filepath.Join(processPath, "exe"))
+			if err != nil {
+				return "", false
+			}
+			s.markHotProcess(pid)
+			return strings.TrimSuffix(exePath, " (deleted)"), true
+		}
+	}
+	return "", false
+}
+
+func (s *linuxSearcher) rememberOwner(processPaths *uidProcessPaths, inode uint32) {
+	pid, found := processPaths.owners[inode]
+	if !found || processPaths.fdCounts[pid] > hotProcessMaxFds {
+		return
+	}
+	s.markHotProcess(pid)
+}
+
+func (s *linuxSearcher) markHotProcess(pid int) {
+	s.hotAccess.Lock()
+	defer s.hotAccess.Unlock()
+	if index := slices.Index(s.hotProcesses, pid); index == 0 {
+		return
+	} else if index > 0 {
+		s.hotProcesses = slices.Delete(s.hotProcesses, index, index+1)
+	}
+	s.hotProcesses = slices.Insert(s.hotProcesses, 0, pid)
+	if len(s.hotProcesses) > hotProcessLimit {
+		s.hotProcesses = s.hotProcesses[:hotProcessLimit]
+	}
+}
+
+func (s *linuxSearcher) forgetHotProcess(pid int) {
+	s.hotAccess.Lock()
+	defer s.hotAccess.Unlock()
+	if index := slices.Index(s.hotProcesses, pid); index >= 0 {
+		s.hotProcesses = slices.Delete(s.hotProcesses, index, index+1)
+	}
+}
+
+func readDirNames(path string) ([]string, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return dir.Readdirnames(-1)
+}
+
+func buildProcessPaths(uid uint32) (*uidProcessPaths, error) {
 	files, err := os.ReadDir(pathProc)
 	if err != nil {
 		return nil, err
 	}
 	buffer := make([]byte, syscall.PathMax)
-	processPaths := make(map[uint32][]string)
+	result := &uidProcessPaths{
+		entries:  make(map[uint32][]string),
+		owners:   make(map[uint32]int),
+		fdCounts: make(map[int]int),
+	}
 	for _, file := range files {
 		if !file.IsDir() || !isPid(file.Name()) {
 			continue
@@ -182,6 +292,10 @@ func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
 		if uid != processPathsAllUsers && info.Sys().(*syscall.Stat_t).Uid != uid {
 			continue
 		}
+		pid, err := strconv.Atoi(file.Name())
+		if err != nil {
+			continue
+		}
 		processPath := filepath.Join(pathProc, file.Name())
 		fdPath := filepath.Join(processPath, "fd")
 		exePath, err := os.Readlink(filepath.Join(processPath, "exe"))
@@ -192,12 +306,13 @@ func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
 			return nil, err
 		}
 		exePath = strings.TrimSuffix(exePath, " (deleted)")
-		fds, err := os.ReadDir(fdPath)
+		fdNames, err := readDirNames(fdPath)
 		if err != nil {
 			continue
 		}
-		for _, fd := range fds {
-			n, err := syscall.Readlink(filepath.Join(fdPath, fd.Name()), buffer)
+		result.fdCounts[pid] = len(fdNames)
+		for _, fdName := range fdNames {
+			n, err := syscall.Readlink(filepath.Join(fdPath, fdName), buffer)
 			if err != nil {
 				continue
 			}
@@ -205,12 +320,15 @@ func buildProcessPaths(uid uint32) (map[uint32][]string, error) {
 			if !ok {
 				continue
 			}
-			if !slices.Contains(processPaths[inode], exePath) {
-				processPaths[inode] = append(processPaths[inode], exePath)
+			if _, owned := result.owners[inode]; !owned {
+				result.owners[inode] = pid
+			}
+			if !slices.Contains(result.entries[inode], exePath) {
+				result.entries[inode] = append(result.entries[inode], exePath)
 			}
 		}
 	}
-	return processPaths, nil
+	return result, nil
 }
 
 func isIgnorableProcError(err error) bool {
