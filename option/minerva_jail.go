@@ -2,14 +2,17 @@ package option
 
 import "github.com/sagernet/sing/common/json/badoption"
 
-// MinervaJailInboundOptions: an inbound that adopts the TUN devices of Minerva jails. Each jail runs
-// in its own network namespace whose only interface is a TUN; minerva-launch creates it inside the
-// namespace and hands the fd to this inbound over a Unix socket. Addresses and DNS come with the fd
-// (the launch spec is the single source); rules match the inbound's tag.
+// MinervaJailInboundOptions: an inbound that adopts the TUN devices of Minerva jails. A jail is a network namespace whose
+// only interface is a TUN; its keeper (minerva-launch) hands the fd to this inbound over a Unix socket. Addresses and DNS
+// come with the fd (the launch spec is the single source).
 type MinervaJailInboundOptions struct {
 	Listen     string             `json:"listen"`
 	Stack      string             `json:"stack,omitempty"`
 	UDPTimeout badoption.Duration `json:"udp_timeout,omitempty"`
+	// Profiles: many apps share a jail. The launcher records which app each program it starts is, and
+	// the connections have the inbound tag "jail-<profile>" for rules. Programs without a profile listed here keep the
+	// inbound's own tag.
+	Profiles []string `json:"profiles,omitempty"`
 	// BypassPrograms is a file of absolute paths, one a line, read again when it changes. Connections of these programs,
 	// and of what they start, carry the user name "bypass", for rules with auth_user.
 	BypassPrograms string `json:"bypass_programs,omitempty"`

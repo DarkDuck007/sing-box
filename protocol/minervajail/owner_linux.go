@@ -17,8 +17,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Which program in a jail made a connection. The launcher sends a socket-diagnostics socket from inside the jail's
-// network namespace with the TUN; the rest is read from /proc (the jail runs as this user and shares its process ids).
+// Which program in a jail made a connection, and which app it belongs to. The keeper sends a socket-diagnostics socket
+// from inside the jail's network namespace with the TUN; the rest is read from /proc (the jail runs as this user and
+// shares its process ids). The launcher starts each program in a host name namespace of its own, which everything it
+// starts inherits, and records whose it is. This tells the apps of one user apart so that each gets its own rules; it
+// isn't a wall between them.
+
+// lookupKept: a flow is judged and then opened; both ask for its owner.
+const lookupKept = time.Second
 
 // BypassUser is metadata.User for a program the user lets out, and for what it starts; rules match it as auth_user.
 const BypassUser = "bypass"
@@ -27,22 +33,75 @@ type owners struct {
 	access sync.Mutex
 	diag   int // -1: the launcher sent none
 	netns  string
-	main   int
+	apps   string
 	hot    []int // owners seen last, newest first
+	recent map[flow]owner
 }
 
-func newOwners(diag, pid int) *owners {
-	ns, _ := os.Readlink(procPath(pid, "ns/net"))
-	return &owners{diag: diag, netns: ns, main: pid}
+type flow struct {
+	network             string
+	source, destination netip.AddrPort
 }
 
-func (o *owners) close() {
+type owner struct {
+	pid     int
+	path    string // of the program
+	profile string
+	at      time.Time
+}
+
+func newOwners(diag int, netns, apps string) *owners {
+	return &owners{diag: diag, netns: netns, apps: apps, recent: make(map[flow]owner)}
+}
+
+// of returns who made a connection; pid 0 if nobody is found.
+func (o *owners) of(network string, source, destination netip.AddrPort) owner {
+	key := flow{network, source, destination}
+	now := time.Now()
 	o.access.Lock()
-	defer o.access.Unlock()
-	if o.diag >= 0 {
-		_ = unix.Close(o.diag)
-		o.diag = -1
+	w, known := o.recent[key]
+	if len(o.recent) > 256 {
+		for k, v := range o.recent {
+			if now.Sub(v.at) > lookupKept {
+				delete(o.recent, k)
+			}
+		}
 	}
+	o.access.Unlock()
+	if known && now.Sub(w.at) < lookupKept {
+		return w
+	}
+	w = owner{pid: o.find(network, source, destination), at: now}
+	if w.pid == 0 {
+		return w
+	}
+	if exe, err := os.Readlink(procPath(w.pid, "exe")); err == nil {
+		w.path = strings.TrimSuffix(exe, " (deleted)")
+	}
+	w.profile = o.profile(w.pid)
+	o.access.Lock()
+	o.recent[key] = w
+	o.access.Unlock()
+	return w
+}
+
+// profile is the app a process belongs to. One that made namespaces of its own is its parent's.
+func (o *owners) profile(pid int) string {
+	for range 64 {
+		if pid <= 1 {
+			return ""
+		}
+		if ns, err := os.Readlink(procPath(pid, "ns/net")); err != nil || ns != o.netns {
+			return ""
+		}
+		if ns, err := os.Readlink(procPath(pid, "ns/uts")); err == nil {
+			if app, err := os.ReadFile(filepath.Join(o.apps, ns)); err == nil {
+				return string(app)
+			}
+		}
+		pid = parentOf(pid)
+	}
+	return ""
 }
 
 // find returns the process holding the socket, or 0.
@@ -100,11 +159,20 @@ func (o *owners) holds(pid int, link string) bool {
 	return false
 }
 
-// startedBy reports whether pid, or a process that started it inside the jail, runs one of the programs. The jail's
-// main process is the app itself and never counts.
+func (o *owners) close() {
+	o.access.Lock()
+	defer o.access.Unlock()
+	if o.diag >= 0 {
+		_ = unix.Close(o.diag)
+		o.diag = -1
+	}
+}
+
+// startedBy reports whether pid, or a process that started it inside the jail, runs one of the programs. The agent
+// leaves apps on the server's list out of them.
 func (o *owners) startedBy(pid int, programs map[string]bool) bool {
 	for range 64 {
-		if pid <= 1 || pid == o.main {
+		if pid <= 1 {
 			return false
 		}
 		if ns, err := os.Readlink(procPath(pid, "ns/net")); err != nil || ns != o.netns {
@@ -185,25 +253,28 @@ func (l *programList) get() map[string]bool {
 	return set
 }
 
-// identify fills in the program behind a connection.
-func (j *jail) identify(metadata *adapter.InboundContext, network string, source, destination M.Socksaddr) {
-	if j.owners == nil || !source.IsIP() || !destination.IsIP() {
-		return
+// identify fills in the program behind a connection and gives the connection its app's inbound tag. It returns the app.
+func (j *jail) identify(metadata *adapter.InboundContext, network string, source, destination M.Socksaddr) string {
+	const unknown = "unknown"
+	if !source.IsIP() || !destination.IsIP() {
+		return unknown
 	}
-	programs := j.inbound.programs.get()
-	if len(programs) == 0 && metadata.Protocol != "" {
-		return // DNS: the program matters only if some may leave
+	w := j.owners.of(network, source.AddrPort(), destination.AddrPort())
+	if w.pid == 0 {
+		return unknown
 	}
-	pid := j.owners.find(network, source.AddrPort(), destination.AddrPort())
-	if pid == 0 {
-		return
-	}
-	info := &adapter.ConnectionOwner{ProcessID: uint32(pid), UserId: -1}
-	if exe, err := os.Readlink(procPath(pid, "exe")); err == nil {
-		info.ProcessPaths = []string{strings.TrimSuffix(exe, " (deleted)")}
+	info := &adapter.ConnectionOwner{ProcessID: uint32(w.pid), UserId: -1}
+	if w.path != "" {
+		info.ProcessPaths = []string{w.path}
 	}
 	metadata.ProcessInfo = info
-	if len(programs) > 0 && j.owners.startedBy(pid, programs) {
+	if programs := j.inbound.programs.get(); len(programs) > 0 && j.owners.startedBy(w.pid, programs) {
 		metadata.User = BypassUser
 	}
+	tag, ok := j.inbound.profiles[w.profile]
+	if !ok {
+		return unknown
+	}
+	metadata.Inbound = tag
+	return w.profile
 }

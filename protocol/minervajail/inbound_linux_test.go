@@ -4,13 +4,14 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
 func validHello() hello {
-	return hello{Version: 1, JailID: "claude", Tun: "minerva0", MTU: 1500,
+	return hello{Version: 2, NetNs: "net:[4026531840]", Apps: "/x", Tun: "minerva0", MTU: 1500,
 		Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}, DNS: []netip.Addr{netip.MustParseAddr("172.19.0.2")}}
 }
 
@@ -23,8 +24,8 @@ func TestHelloValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, mutate := range map[string]func(*hello){
-		"version": func(m *hello) { m.Version = 2 },
-		"jail id": func(m *hello) { m.JailID = "../x" },
+		"version": func(m *hello) { m.Version = 1 },
+		"netns":   func(m *hello) { m.NetNs = "../x" },
 		"tun":     func(m *hello) { m.Tun = "eth0;" },
 		"mtu":     func(m *hello) { m.MTU = 100 },
 		"address": func(m *hello) { m.Address = nil },
@@ -65,7 +66,7 @@ func TestReadHelloTakesExactlyOneFd(t *testing.T) {
 	r, w, _ := os.Pipe()
 	defer r.Close()
 	defer w.Close()
-	line := []byte(`{"v":1,"jail_id":"claude","tun":"minerva0","mtu":1500,"address":["172.19.0.1/30"],"dns":["172.19.0.2"]}` + "\n")
+	line := []byte(`{"v":2,"netns":"net:[1]","apps":"/x","tun":"minerva0","mtu":1500,"address":["172.19.0.1/30"],"dns":["172.19.0.2"]}` + "\n")
 	if _, _, err := a.WriteMsgUnix(line, unix.UnixRights(int(r.Fd())), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestReadHelloTakesExactlyOneFd(t *testing.T) {
 	if diag != -1 {
 		t.Errorf("diagnostics fd %d from a hello without one", diag)
 	}
-	if m.JailID != "claude" || m.validate() != nil {
+	if m.NetNs != "net:[1]" || m.validate() != nil {
 		t.Fatalf("hello %+v", m)
 	}
 	// No fd, or three: refused, and nothing leaks.
@@ -139,9 +140,9 @@ func TestOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	o := newOwners(diag, 1)
+	netns, _ := os.Readlink("/proc/self/ns/net")
+	o := newOwners(diag, netns, t.TempDir())
 	defer o.close()
-	o.netns, _ = os.Readlink("/proc/self/ns/net")
 	src, dst := c.LocalAddr().(*net.TCPAddr).AddrPort(), c.RemoteAddr().(*net.TCPAddr).AddrPort()
 	for range 2 { // the second time from the recent owners
 		if pid := o.find("tcp", src, dst); pid != os.Getpid() {
@@ -163,8 +164,17 @@ func TestOwners(t *testing.T) {
 	if o.startedBy(child.Pid, map[string]bool{"/nowhere": true}) {
 		t.Error("an unlisted program is let out")
 	}
-	o.main = os.Getpid()
-	if o.startedBy(child.Pid, map[string]bool{exe: true}) {
-		t.Error("the jail's own app counts as a listed program")
+	if p := o.profile(child.Pid); p != "" {
+		t.Errorf("profile %q before any is recorded", p)
+	}
+	uts, _ := os.Readlink("/proc/self/ns/uts")
+	if err := os.WriteFile(filepath.Join(o.apps, uts), []byte("browsers"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p := o.profile(child.Pid); p != "browsers" {
+		t.Errorf("profile %q, want browsers", p)
+	}
+	if w := o.of("tcp", src, dst); w.pid != os.Getpid() || w.path != exe {
+		t.Errorf("owner %+v", w)
 	}
 }

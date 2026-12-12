@@ -17,10 +17,10 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-// jail is one adopted TUN: one launch of a jail, with its own stack.
+// jail is one adopted TUN, with its own stack.
 type jail struct {
 	inbound *Inbound
-	id      string
+	conn    net.Conn // to the keeper; open as long as the TUN is served
 	pid     int32
 	dns     []netip.Addr
 	pidfd   *os.File
@@ -30,12 +30,12 @@ type jail struct {
 	once    sync.Once
 }
 
-// watch waits until the jail's main process exits, then releases the TUN (and with it the namespace).
+// watch waits until the jail's keeper exits, then releases the TUN (and with it the namespace).
 func (j *jail) watch() {
 	if err := waitPidfd(j.pidfd); err != nil {
 		return // closed by j.close
 	}
-	j.close("process exited")
+	j.close("its keeper ended")
 }
 
 func (j *jail) close(reason string) {
@@ -54,8 +54,9 @@ func (j *jail) close(reason string) {
 		if j.owners != nil {
 			j.owners.close()
 		}
+		_ = j.conn.Close()
 		if reason != "" {
-			h.logger.Info("jail ", j.id, " (pid ", j.pid, ") detached: ", reason)
+			h.logger.Info("jail of keeper ", j.pid, " detached: ", reason)
 		}
 	})
 }
@@ -71,7 +72,14 @@ func (j *jail) JudgeFlow(network uint8, source netip.AddrPort, destination netip
 		}
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
-	return adapter.JudgeFlow(j.inbound.router, j.metadata(), network, source, destination, firstPacket)
+	metadata := j.metadata()
+	switch network {
+	case uint8(header.TCPProtocolNumber):
+		j.identify(&metadata, N.NetworkTCP, M.SocksaddrFromNetIP(source), M.SocksaddrFromNetIP(destination))
+	case uint8(header.UDPProtocolNumber):
+		j.identify(&metadata, N.NetworkUDP, M.SocksaddrFromNetIP(source), M.SocksaddrFromNetIP(destination))
+	}
+	return adapter.JudgeFlow(j.inbound.router, metadata, network, source, destination, firstPacket)
 }
 
 func (j *jail) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
@@ -81,8 +89,8 @@ func (j *jail) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.So
 	metadata.Source = source
 	metadata.Destination = destination
 	metadata.Protocol = C.ProtocolDNS
-	j.identify(&metadata, N.NetworkUDP, source, destination)
-	j.inbound.logger.DebugContext(ctx, "jail ", j.id, ": DNS packet from ", source)
+	app := j.identify(&metadata, N.NetworkUDP, source, destination)
+	j.inbound.logger.DebugContext(ctx, "jail ", app, ": DNS packet from ", source)
 	j.inbound.router.HijackDNSPacket(ctx, payload, writer, metadata)
 }
 
@@ -94,8 +102,8 @@ func (j *jail) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Sock
 	if slices.Contains(j.dns, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
-	j.identify(&metadata, N.NetworkTCP, source, destination)
-	j.inbound.logger.InfoContext(ctx, "jail ", j.id, ": connection to ", destination)
+	app := j.identify(&metadata, N.NetworkTCP, source, destination)
+	j.inbound.logger.InfoContext(ctx, "jail ", app, ": connection to ", destination)
 	j.inbound.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
@@ -107,7 +115,7 @@ func (j *jail) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, sou
 	if slices.Contains(j.dns, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
-	j.identify(&metadata, N.NetworkUDP, source, destination)
-	j.inbound.logger.InfoContext(ctx, "jail ", j.id, ": packet connection to ", destination)
+	app := j.identify(&metadata, N.NetworkUDP, source, destination)
+	j.inbound.logger.InfoContext(ctx, "jail ", app, ": packet connection to ", destination)
 	j.inbound.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

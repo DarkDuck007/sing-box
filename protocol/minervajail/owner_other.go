@@ -9,9 +9,9 @@ import (
 
 type owners struct{}
 
-func newOwners(int, int) *owners { return nil }
-func (o *owners) close()         {}
+func newOwners(int, string, string) *owners { return nil }
+func (o *owners) close()                    {}
 
 type programList struct{ path string }
 
-func (j *jail) identify(*adapter.InboundContext, string, M.Socksaddr, M.Socksaddr) {}
+func (j *jail) identify(*adapter.InboundContext, string, M.Socksaddr, M.Socksaddr) string { return "" }

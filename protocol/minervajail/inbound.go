@@ -1,13 +1,10 @@
 // Package minervajail adopts the TUN devices of Minerva jails (Minerva decision D23).
 //
-// A jail runs in its own network namespace whose only interface is a TUN. minerva-launch creates the
-// TUN inside the namespace, connects to this inbound's Unix socket and sends one hello line with the
-// fd (SCM_RIGHTS). Each fd gets its own userspace stack; every connection from it is routed with
-// metadata.Inbound = this inbound's tag. If sing-box stops, the fds close, the devices vanish and the
-// jails have no route at all: fail-closed without a firewall.
-//
-// The TUN file keeps the jail's namespace alive, so the end of a jail is watched explicitly: a pidfd
-// on the launcher's process (which execs the jail's main process).
+// A jail is a network namespace whose only interface is a TUN. Its keeper (minerva-launch) connects to this inbound's
+// Unix socket and sends one hello line with the fd (SCM_RIGHTS) and a socket to look up connection owners with. The
+// connection then stays open: its end tells the keeper that this engine is gone, and the keeper lends the same TUN to the
+// next one. Each fd gets its own userspace stack. A connection is routed as the app that made it (see owner_linux.go).
+// The jail has no other way out, so without sing-box it has no network: fail-closed without a firewall.
 package minervajail
 
 import (
@@ -17,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sync"
 	"time"
@@ -45,6 +43,7 @@ type Inbound struct {
 	stack          string
 	udpTimeout     time.Duration
 	programs       *programList
+	profiles       map[string]string // profile → inbound tag
 	listener       *net.UnixListener
 
 	access sync.Mutex
@@ -71,7 +70,15 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if udpTimeout == 0 {
 		udpTimeout = C.UDPTimeout
 	}
+	profiles := make(map[string]string)
+	for _, p := range options.Profiles {
+		if !jailIDPattern.MatchString(p) {
+			return nil, E.New("invalid profile ", p)
+		}
+		profiles[p] = "jail-" + p
+	}
 	return &Inbound{
+		profiles:       profiles,
 		Adapter:        inbound.NewAdapter(C.TypeMinervaJail, tag),
 		ctx:            ctx,
 		router:         router,
@@ -139,7 +146,8 @@ func (h *Inbound) acceptLoop() {
 // hello is what minerva-launch sends with the TUN fd.
 type hello struct {
 	Version int            `json:"v"`
-	JailID  string         `json:"jail_id"`
+	NetNs   string         `json:"netns"` // as /proc/<pid>/ns/net shows it
+	Apps    string         `json:"apps"`  // directory with the profile of each started program, see owners.profile
 	Tun     string         `json:"tun"`
 	MTU     uint32         `json:"mtu"`
 	Address []netip.Prefix `json:"address"`
@@ -148,15 +156,18 @@ type hello struct {
 
 var (
 	jailIDPattern  = regexp.MustCompile(`^[a-z0-9-]{1,24}$`)
+	netnsPattern   = regexp.MustCompile(`^net:\[[0-9]+\]$`)
 	tunNamePattern = regexp.MustCompile(`^[a-z0-9]{1,15}$`)
 )
 
 func (m *hello) validate() error {
 	switch {
-	case m.Version != 1:
+	case m.Version != 2:
 		return E.New("unsupported hello version ", m.Version)
-	case !jailIDPattern.MatchString(m.JailID):
-		return E.New("invalid jail_id")
+	case !netnsPattern.MatchString(m.NetNs):
+		return E.New("invalid netns")
+	case !filepath.IsAbs(m.Apps):
+		return E.New("invalid apps directory")
 	case !tunNamePattern.MatchString(m.Tun):
 		return E.New("invalid tun name")
 	case m.MTU < 1280 || m.MTU > 65535:
@@ -168,7 +179,6 @@ func (m *hello) validate() error {
 }
 
 func (h *Inbound) handle(conn *net.UnixConn) {
-	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	reply := func(err error) {
 		msg := map[string]any{"ok": err == nil}
@@ -182,6 +192,7 @@ func (h *Inbound) handle(conn *net.UnixConn) {
 	if err != nil {
 		h.logger.Error("refused a jail: ", err)
 		reply(err)
+		_ = conn.Close()
 		return
 	}
 	reply(nil)
@@ -217,7 +228,7 @@ func (h *Inbound) adopt(conn *net.UnixConn) (*jail, error) {
 	if err != nil {
 		return nil, E.Cause(err, "pidfd for ", peer.pid)
 	}
-	j := &jail{inbound: h, id: m.JailID, pid: peer.pid, dns: m.DNS, pidfd: pidfd, owners: newOwners(diagFd, int(peer.pid))}
+	j := &jail{inbound: h, conn: conn, pid: peer.pid, dns: m.DNS, pidfd: pidfd, owners: newOwners(diagFd, m.NetNs, m.Apps)}
 	tunOptions := tun.Options{
 		Name:           m.Tun,
 		MTU:            m.MTU,
@@ -269,6 +280,6 @@ func (h *Inbound) adopt(conn *net.UnixConn) (*jail, error) {
 	}
 	h.jails[j] = struct{}{}
 	h.access.Unlock()
-	h.logger.Info("jail ", m.JailID, " (pid ", peer.pid, ") attached: ", m.Tun, " ", fmt.Sprint(m.Address))
+	h.logger.Info("jail of keeper ", peer.pid, " attached: ", m.Tun, " ", fmt.Sprint(m.Address))
 	return j, nil
 }
