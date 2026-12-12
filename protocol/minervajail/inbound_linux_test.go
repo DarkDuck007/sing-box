@@ -70,32 +70,35 @@ func TestReadHelloTakesExactlyOneFd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var m hello
-	fd, err := readHello(b, &m)
+	fd, diag, err := readHello(b, &m)
 	if err != nil {
 		t.Fatal(err)
 	}
 	unix.Close(fd)
+	if diag != -1 {
+		t.Errorf("diagnostics fd %d from a hello without one", diag)
+	}
 	if m.JailID != "claude" || m.validate() != nil {
 		t.Fatalf("hello %+v", m)
 	}
-	// No fd, or two: refused, and nothing leaks.
+	// No fd, or three: refused, and nothing leaks.
 	if _, err := a.Write(line); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readHello(b, &m); err == nil {
+	if _, _, err := readHello(b, &m); err == nil {
 		t.Error("hello without an fd accepted")
 	}
-	if _, _, err := a.WriteMsgUnix(line, unix.UnixRights(int(r.Fd()), int(w.Fd())), nil); err != nil {
+	if _, _, err := a.WriteMsgUnix(line, unix.UnixRights(int(r.Fd()), int(w.Fd()), int(w.Fd())), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readHello(b, &m); err == nil {
-		t.Error("hello with two fds accepted")
+	if _, _, err := readHello(b, &m); err == nil {
+		t.Error("hello with three fds accepted")
 	}
 	// Unknown fields are refused.
 	if _, _, err := a.WriteMsgUnix([]byte(`{"v":1,"surprise":true}`+"\n"), unix.UnixRights(int(r.Fd())), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readHello(b, &m); err == nil {
+	if _, _, err := readHello(b, &m); err == nil {
 		t.Error("unknown field accepted")
 	}
 }
@@ -115,4 +118,53 @@ func TestPidfdSeesExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = p.Wait()
+}
+
+// The owner of a connection, and programs let out together with what they start.
+func TestOwners(t *testing.T) {
+	diag, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_INET_DIAG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Connect(diag, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	c, err := net.Dial("tcp4", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	o := newOwners(diag, 1)
+	defer o.close()
+	o.netns, _ = os.Readlink("/proc/self/ns/net")
+	src, dst := c.LocalAddr().(*net.TCPAddr).AddrPort(), c.RemoteAddr().(*net.TCPAddr).AddrPort()
+	for range 2 { // the second time from the recent owners
+		if pid := o.find("tcp", src, dst); pid != os.Getpid() {
+			t.Fatalf("owner %d, want %d", pid, os.Getpid())
+		}
+	}
+	if pid := o.find("tcp", netip.AddrPortFrom(src.Addr(), 1), dst); pid != 0 {
+		t.Errorf("owner %d of a socket that doesn't exist", pid)
+	}
+	exe, _ := os.Executable()
+	child, err := os.StartProcess("/bin/sleep", []string{"sleep", "30"}, &os.ProcAttr{})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer func() { _ = child.Kill(); _, _ = child.Wait() }()
+	if !o.startedBy(child.Pid, map[string]bool{exe: true}) {
+		t.Error("a child of a listed program isn't let out")
+	}
+	if o.startedBy(child.Pid, map[string]bool{"/nowhere": true}) {
+		t.Error("an unlisted program is let out")
+	}
+	o.main = os.Getpid()
+	if o.startedBy(child.Pid, map[string]bool{exe: true}) {
+		t.Error("the jail's own app counts as a listed program")
+	}
 }

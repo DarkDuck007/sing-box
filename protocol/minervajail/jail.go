@@ -24,6 +24,7 @@ type jail struct {
 	pid     int32
 	dns     []netip.Addr
 	pidfd   *os.File
+	owners  *owners
 	tun     tun.Tun
 	stack   tun.Stack
 	once    sync.Once
@@ -50,6 +51,9 @@ func (j *jail) close(reason string) {
 			_ = j.tun.Close()
 		}
 		_ = j.pidfd.Close()
+		if j.owners != nil {
+			j.owners.close()
+		}
 		if reason != "" {
 			h.logger.Info("jail ", j.id, " (pid ", j.pid, ") detached: ", reason)
 		}
@@ -77,6 +81,7 @@ func (j *jail) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.So
 	metadata.Source = source
 	metadata.Destination = destination
 	metadata.Protocol = C.ProtocolDNS
+	j.identify(&metadata, N.NetworkUDP, source, destination)
 	j.inbound.logger.DebugContext(ctx, "jail ", j.id, ": DNS packet from ", source)
 	j.inbound.router.HijackDNSPacket(ctx, payload, writer, metadata)
 }
@@ -89,6 +94,7 @@ func (j *jail) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Sock
 	if slices.Contains(j.dns, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
+	j.identify(&metadata, N.NetworkTCP, source, destination)
 	j.inbound.logger.InfoContext(ctx, "jail ", j.id, ": connection to ", destination)
 	j.inbound.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
@@ -101,6 +107,7 @@ func (j *jail) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, sou
 	if slices.Contains(j.dns, destination.Addr) {
 		metadata.Protocol = C.ProtocolDNS
 	}
+	j.identify(&metadata, N.NetworkUDP, source, destination)
 	j.inbound.logger.InfoContext(ctx, "jail ", j.id, ": packet connection to ", destination)
 	j.inbound.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

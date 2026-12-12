@@ -51,13 +51,13 @@ func peerCredentials(conn *net.UnixConn) (credentials, error) {
 	return credentials{pid: cred.Pid, uid: cred.Uid}, nil
 }
 
-// readHello reads one JSON line carrying exactly one fd.
-func readHello(conn *net.UnixConn, m *hello) (int, error) {
+// readHello reads one JSON line carrying the TUN and, from newer launchers, a socket-diagnostics socket (else -1).
+func readHello(conn *net.UnixConn, m *hello) (tunFd, diagFd int, err error) {
 	buf := make([]byte, 4096)
 	oob := make([]byte, unix.CmsgSpace(4*4))
 	n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
 	if err != nil {
-		return -1, E.Cause(err, "read hello")
+		return -1, -1, E.Cause(err, "read hello")
 	}
 	var fds []int
 	if msgs, err := unix.ParseSocketControlMessage(oob[:oobn]); err == nil {
@@ -67,17 +67,17 @@ func readHello(conn *net.UnixConn, m *hello) (int, error) {
 			}
 		}
 	}
-	fail := func(err error) (int, error) {
+	fail := func(err error) (int, int, error) {
 		for _, fd := range fds {
 			_ = unix.Close(fd)
 		}
-		return -1, err
+		return -1, -1, err
 	}
 	if flags&(unix.MSG_CTRUNC|unix.MSG_TRUNC) != 0 {
 		return fail(E.New("hello truncated"))
 	}
-	if len(fds) != 1 {
-		return fail(E.New("expected one fd, got ", len(fds)))
+	if len(fds) != 1 && len(fds) != 2 {
+		return fail(E.New("expected the TUN and at most one more fd, got ", len(fds)))
 	}
 	line, _, _ := bytes.Cut(buf[:n], []byte("\n"))
 	dec := json.NewDecoder(bytes.NewReader(line))
@@ -85,8 +85,13 @@ func readHello(conn *net.UnixConn, m *hello) (int, error) {
 	if err := dec.Decode(m); err != nil {
 		return fail(E.Cause(err, "decode hello"))
 	}
-	unix.CloseOnExec(fds[0])
-	return fds[0], nil
+	for _, fd := range fds {
+		unix.CloseOnExec(fd)
+	}
+	if len(fds) == 2 {
+		return fds[0], fds[1], nil
+	}
+	return fds[0], -1, nil
 }
 
 func closeFd(fd int) error { return unix.Close(fd) }

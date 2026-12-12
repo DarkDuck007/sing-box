@@ -44,6 +44,7 @@ type Inbound struct {
 	listen         string
 	stack          string
 	udpTimeout     time.Duration
+	programs       *programList
 	listener       *net.UnixListener
 
 	access sync.Mutex
@@ -79,6 +80,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		listen:         options.Listen,
 		stack:          stack,
 		udpTimeout:     udpTimeout,
+		programs:       &programList{path: options.BypassPrograms},
 		jails:          make(map[*jail]struct{}),
 	}, nil
 }
@@ -195,7 +197,7 @@ func (h *Inbound) adopt(conn *net.UnixConn) (*jail, error) {
 		return nil, E.New("peer uid ", peer.uid, " is not this user")
 	}
 	var m hello
-	tunFd, err := readHello(conn, &m)
+	tunFd, diagFd, err := readHello(conn, &m)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +205,9 @@ func (h *Inbound) adopt(conn *net.UnixConn) (*jail, error) {
 	defer func() {
 		if !ok {
 			_ = closeFd(tunFd)
+			if diagFd >= 0 {
+				_ = closeFd(diagFd)
+			}
 		}
 	}()
 	if err := m.validate(); err != nil {
@@ -212,7 +217,7 @@ func (h *Inbound) adopt(conn *net.UnixConn) (*jail, error) {
 	if err != nil {
 		return nil, E.Cause(err, "pidfd for ", peer.pid)
 	}
-	j := &jail{inbound: h, id: m.JailID, pid: peer.pid, dns: m.DNS, pidfd: pidfd}
+	j := &jail{inbound: h, id: m.JailID, pid: peer.pid, dns: m.DNS, pidfd: pidfd, owners: newOwners(diagFd, int(peer.pid))}
 	tunOptions := tun.Options{
 		Name:           m.Tun,
 		MTU:            m.MTU,

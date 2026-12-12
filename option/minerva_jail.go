@@ -10,4 +10,7 @@ type MinervaJailInboundOptions struct {
 	Listen     string             `json:"listen"`
 	Stack      string             `json:"stack,omitempty"`
 	UDPTimeout badoption.Duration `json:"udp_timeout,omitempty"`
+	// BypassPrograms is a file of absolute paths, one a line, read again when it changes. Connections of these programs,
+	// and of what they start, carry the user name "bypass", for rules with auth_user.
+	BypassPrograms string `json:"bypass_programs,omitempty"`
 }
