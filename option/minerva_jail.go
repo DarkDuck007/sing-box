@@ -1,14 +1,20 @@
 package option
 
-import "github.com/sagernet/sing/common/json/badoption"
+import (
+	"net/netip"
+
+	"github.com/sagernet/sing/common/json/badoption"
+)
 
 // MinervaJailInboundOptions: an inbound that adopts the TUN devices of Minerva jails. A jail is a network namespace whose
 // only interface is a TUN; its keeper (minerva-launch) hands the fd to this inbound over a Unix socket. Addresses and DNS
 // come with the fd (the launch spec is the single source).
 type MinervaJailInboundOptions struct {
-	Listen     string             `json:"listen"`
-	Stack      string             `json:"stack,omitempty"`
-	UDPTimeout badoption.Duration `json:"udp_timeout,omitempty"`
+	Listen string `json:"listen"`
+	// Address of the adapter on Windows. The fake addresses are in its range.
+	Address    badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	Stack      string                           `json:"stack,omitempty"`
+	UDPTimeout badoption.Duration               `json:"udp_timeout,omitempty"`
 	// Profiles: many apps share a jail. The launcher records which app each program it starts is, and
 	// the connections have the inbound tag "jail-<profile>" for rules. Programs without a profile listed here keep the
 	// inbound's own tag.

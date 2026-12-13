@@ -1,3 +1,5 @@
+//go:build !windows
+
 // Package minervajail adopts the TUN devices of Minerva jails (Minerva decision D23).
 //
 // A jail is a network namespace whose only interface is a TUN. Its keeper (minerva-launch) connects to this inbound's
@@ -155,7 +157,6 @@ type hello struct {
 }
 
 var (
-	jailIDPattern  = regexp.MustCompile(`^[a-z0-9-]{1,24}$`)
 	netnsPattern   = regexp.MustCompile(`^net:\[[0-9]+\]$`)
 	tunNamePattern = regexp.MustCompile(`^[a-z0-9]{1,15}$`)
 )

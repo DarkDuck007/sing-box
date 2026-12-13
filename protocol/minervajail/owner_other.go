@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package minervajail
 
@@ -11,7 +11,5 @@ type owners struct{}
 
 func newOwners(int, string, string) *owners { return nil }
 func (o *owners) close()                    {}
-
-type programList struct{ path string }
 
 func (j *jail) identify(*adapter.InboundContext, string, M.Socksaddr, M.Socksaddr) string { return "" }
