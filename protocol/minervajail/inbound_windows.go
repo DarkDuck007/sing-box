@@ -8,6 +8,7 @@ package minervajail
 import (
 	"context"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"strings"
 
@@ -31,6 +32,20 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type Inbound struct {
 	*tun.Inbound // the adapter's, which asks routerFor
+	loopback     *loopback
+}
+
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if err := h.Inbound.Start(stage, scope); err != nil {
+		return err
+	}
+	if stage == adapter.StartStateStart && h.loopback != nil {
+		if err := h.loopback.start(); err != nil {
+			return E.Cause(err, "listen for names on loopback")
+		}
+		scope.Add(h.loopback.close)
+	}
+	return nil
 }
 
 func (h *Inbound) Type() string { return C.TypeMinervaJail }
@@ -56,7 +71,20 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	return &Inbound{t.(*tun.Inbound)}, nil
+	r := &routerFor{router, w, logger}
+	in := &Inbound{Inbound: t.(*tun.Inbound)}
+	if options.LoopbackDNS != "" {
+		dns, err := netip.ParseAddr(options.LoopbackDNS)
+		if err != nil {
+			return nil, E.Cause(err, "loopback_dns")
+		}
+		fake, err := netip.ParsePrefix(options.LoopbackRange)
+		if err != nil || !dns.IsLoopback() || !fake.Addr().IsLoopback() {
+			return nil, E.New("loopback_dns and loopback_range must be on loopback")
+		}
+		in.loopback = &loopback{ctx: ctx, router: r, logger: logger, tag: tag, dns: netip.AddrPortFrom(dns, 53), fake: fake, ports: options.LoopbackPorts}
+	}
+	return in, nil
 }
 
 // whose finds the app behind a connection.

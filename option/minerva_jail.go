@@ -12,9 +12,14 @@ import (
 type MinervaJailInboundOptions struct {
 	Listen string `json:"listen"`
 	// Address of the adapter on Windows. The fake addresses are in its range.
-	Address    badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	Stack      string                           `json:"stack,omitempty"`
-	UDPTimeout badoption.Duration               `json:"udp_timeout,omitempty"`
+	Address badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	Stack   string                           `json:"stack,omitempty"`
+	// Loopback, on Windows: when a VPN's kill switch blocks the adapter. Windows asks for names at LoopbackDNS, fake addresses are in
+	// LoopbackRange (the DNS server's fakeip range), and the engine listens on each one it gives out, on LoopbackPorts.
+	LoopbackDNS   string             `json:"loopback_dns,omitempty"`
+	LoopbackRange string             `json:"loopback_range,omitempty"`
+	LoopbackPorts []uint16           `json:"loopback_ports,omitempty"`
+	UDPTimeout    badoption.Duration `json:"udp_timeout,omitempty"`
 	// Profiles: many apps share a jail. The launcher records which app each program it starts is, and
 	// the connections have the inbound tag "jail-<profile>" for rules. Programs without a profile listed here keep the
 	// inbound's own tag.
