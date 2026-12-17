@@ -43,6 +43,7 @@ func (l *loopback) start() error {
 	l.access.Lock()
 	l.conn, l.listeners = conn, make(map[netip.AddrPort]net.Listener)
 	l.access.Unlock()
+	l.logger.Info("loopback: names at ", l.dns)
 	go l.serveDNS(conn)
 	return nil
 }
@@ -76,6 +77,7 @@ func (l *loopback) serveDNS(conn *net.UDPConn) {
 		}
 		payload := append([]byte(nil), packet[:n]...)
 		ctx := log.ContextWithNewID(l.ctx)
+		l.logger.InfoContext(ctx, "loopback: DNS question from ", from)
 		metadata := adapter.InboundContext{
 			Inbound: l.tag, InboundType: C.TypeMinervaJail, Network: N.NetworkUDP, Protocol: C.ProtocolDNS,
 			Source: M.SocksaddrFromNetIP(from), Destination: M.SocksaddrFromNetIP(l.dns),
@@ -124,6 +126,7 @@ func (l *loopback) listen(address netip.Addr) {
 		}
 		l.listeners[at] = listener
 		l.access.Unlock()
+		l.logger.Info("loopback: listening on ", at)
 		go l.accept(listener, at)
 	}
 }
