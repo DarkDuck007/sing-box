@@ -37,16 +37,17 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type Inbound struct {
 	inbound.Adapter
-	ctx            context.Context
-	router         adapter.Router
-	logger         log.ContextLogger
-	networkManager adapter.NetworkManager
-	listen         string
-	stack          string
-	udpTimeout     time.Duration
-	programs       *programList
-	profiles       map[string]string // profile → inbound tag
-	listener       *net.UnixListener
+	ctx                context.Context
+	router             adapter.Router
+	logger             log.ContextLogger
+	networkManager     adapter.NetworkManager
+	listen             string
+	requireDiagnostics bool
+	stack              string
+	udpTimeout         time.Duration
+	programs           *programList
+	profiles           map[string]string // profile → inbound tag
+	listener           *net.UnixListener
 
 	access sync.Mutex
 	jails  map[*jail]struct{}
@@ -80,17 +81,18 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		profiles[p] = "jail-" + p
 	}
 	return &Inbound{
-		profiles:       profiles,
-		Adapter:        inbound.NewAdapter(C.TypeMinervaJail, tag),
-		ctx:            ctx,
-		router:         router,
-		logger:         logger,
-		networkManager: service.FromContext[adapter.NetworkManager](ctx),
-		listen:         options.Listen,
-		stack:          stack,
-		udpTimeout:     udpTimeout,
-		programs:       &programList{path: options.BypassPrograms},
-		jails:          make(map[*jail]struct{}),
+		profiles:           profiles,
+		Adapter:            inbound.NewAdapter(C.TypeMinervaJail, tag),
+		ctx:                ctx,
+		router:             router,
+		logger:             logger,
+		networkManager:     service.FromContext[adapter.NetworkManager](ctx),
+		listen:             options.Listen,
+		requireDiagnostics: options.RequireDiagnostics,
+		stack:              stack,
+		udpTimeout:         udpTimeout,
+		programs:           &programList{path: options.BypassPrograms},
+		jails:              make(map[*jail]struct{}),
 	}, nil
 }
 
@@ -224,6 +226,11 @@ func (h *Inbound) adopt(conn *net.UnixConn) (*jail, error) {
 	}()
 	if err := m.validate(); err != nil {
 		return nil, err
+	}
+	if h.requireDiagnostics {
+		if err := validateDescriptors(tunFd, diagFd, m.Tun); err != nil {
+			return nil, err
+		}
 	}
 	pidfd, err := openPidfd(peer.pid)
 	if err != nil {

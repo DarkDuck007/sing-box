@@ -11,6 +11,8 @@ import (
 // come with the fd (the launch spec is the single source).
 type MinervaJailInboundOptions struct {
 	Listen string `json:"listen"`
+	// Linux service workers require a TUN and socket diagnostics. Legacy standalone keepers may supply just the TUN.
+	RequireDiagnostics bool `json:"require_diagnostics,omitempty"`
 	// Address of the adapter on Windows. The fake addresses are in its range.
 	Address badoption.Listable[netip.Prefix] `json:"address,omitempty"`
 	Stack   string                           `json:"stack,omitempty"`

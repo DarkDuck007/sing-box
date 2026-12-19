@@ -122,3 +122,41 @@ func waitPidfd(f *os.File) error {
 		return true
 	})
 }
+
+// The keeper passes descriptors in order. Check the kernel objects before
+// handing either one to the stack or starting the ownership lookup.
+func validateDescriptors(tunFD, diagFD int, name string) error {
+	if diagFD < 0 {
+		return E.New("service jail requires socket diagnostics")
+	}
+	if err := validateDiagnostics(diagFD); err != nil {
+		return err
+	}
+	var ifr unix.Ifreq
+	if err := unix.IoctlIfreq(tunFD, unix.TUNGETIFF, &ifr); err != nil {
+		return E.Cause(err, "expected a TUN descriptor")
+	}
+	const mask = unix.IFF_TUN | unix.IFF_TAP | unix.IFF_NO_PI
+	if ifr.Name() != name || ifr.Uint16()&mask != unix.IFF_TUN|unix.IFF_NO_PI {
+		return E.New("unexpected jail TUN name or flags")
+	}
+	return nil
+}
+
+func validateDiagnostics(fd int) error {
+	for _, check := range []struct{ option, want int }{
+		{unix.SO_DOMAIN, unix.AF_NETLINK},
+		{unix.SO_PROTOCOL, unix.NETLINK_INET_DIAG},
+		{unix.SO_TYPE, unix.SOCK_DGRAM},
+	} {
+		if got, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, check.option); err != nil || got != check.want {
+			return E.New("expected a socket diagnostics descriptor")
+		}
+	}
+	addr, err := unix.Getpeername(fd)
+	peer, ok := addr.(*unix.SockaddrNetlink)
+	if err != nil || !ok || peer.Pid != 0 || peer.Groups != 0 {
+		return E.New("expected kernel diagnostics peer")
+	}
+	return nil
+}

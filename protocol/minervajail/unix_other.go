@@ -22,3 +22,5 @@ func readHello(*net.UnixConn, *hello) (int, int, error)  { return -1, -1, errUns
 func closeFd(int) error                                  { return nil }
 func openPidfd(int32) (*os.File, error)                  { return nil, errUnsupported }
 func waitPidfd(*os.File) error                           { return errUnsupported }
+
+func validateDescriptors(int, int, string) error { return errUnsupported }

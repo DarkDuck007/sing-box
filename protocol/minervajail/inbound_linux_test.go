@@ -178,3 +178,48 @@ func TestOwners(t *testing.T) {
 		t.Errorf("owner %+v", w)
 	}
 }
+
+func TestServiceRefusesLegacyKeeper(t *testing.T) {
+	a, b := socketPair(t)
+	defer a.Close()
+	defer b.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	line := []byte(`{"v":2,"netns":"net:[1]","apps":"/x","tun":"minerva0","mtu":1500,"address":["172.19.0.1/30"],"dns":["172.19.0.2"]}` + "\n")
+	if _, _, err := a.WriteMsgUnix(line, unix.UnixRights(int(r.Fd())), nil); err != nil {
+		t.Fatal(err)
+	}
+	h := Inbound{requireDiagnostics: true}
+	if _, err := h.adopt(b); err == nil || err.Error() != "service jail requires socket diagnostics" {
+		t.Fatalf("unexpected adoption result: %v", err)
+	}
+}
+
+func TestServiceDescriptorTypes(t *testing.T) {
+	diag, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_INET_DIAG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(diag)
+	if err = unix.Connect(diag, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		t.Fatal(err)
+	}
+	if err = validateDiagnostics(diag); err != nil {
+		t.Fatal(err)
+	}
+	route, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(route)
+	if validateDiagnostics(route) == nil {
+		t.Fatal("routing socket accepted as diagnostics")
+	}
+	if validateDescriptors(route, diag, "minerva0") == nil {
+		t.Fatal("routing socket accepted as TUN")
+	}
+}
