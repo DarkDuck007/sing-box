@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -221,5 +222,77 @@ func TestServiceDescriptorTypes(t *testing.T) {
 	}
 	if validateDescriptors(route, diag, "minerva0") == nil {
 		t.Fatal("routing socket accepted as TUN")
+	}
+}
+
+// A table from /proc: connected, bound only, and an IPv6 socket used for IPv4.
+func TestInodeInTable(t *testing.T) {
+	const table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n" +
+		" 1145: 010013AC:81B0 020013AC:0035 01 00000000:00000000 00:00000000 00000000  1000        0 41 2 0 0\n" +
+		" 1146: 00000000:81B1 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 42 2 0 0\n" +
+		" 1147: 0000000000000000FFFF0000010013AC:81B2 0000000000000000FFFF00002A0200C0:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 43 2 0 0\n"
+	at := netip.MustParseAddrPort
+	for _, c := range []struct {
+		source, destination string
+		want                uint32
+	}{
+		{"172.19.0.1:33200", "172.19.0.2:53", 41},
+		{"172.19.0.1:33200", "172.19.0.3:53", 0},
+		{"172.19.0.1:33201", "172.19.0.2:53", 42},
+		{"172.19.0.1:33202", "192.0.2.42:443", 43},
+		{"172.19.0.1:33203", "192.0.2.42:443", 0},
+	} {
+		if n := inodeIn(table, at(c.source), at(c.destination)); n != c.want {
+			t.Errorf("%s to %s: %d, want %d", c.source, c.destination, n, c.want)
+		}
+	}
+}
+
+// The kernel's diagnostics may be missing; the tables in /proc are always there.
+func TestOwnerWithoutDiagnostics(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	c, err := net.Dial("tcp4", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	null, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0) // no answers come from this one
+	if err != nil {
+		t.Fatal(err)
+	}
+	netns, _ := os.Readlink("/proc/self/ns/net")
+	o := newOwners(null, netns, t.TempDir())
+	defer o.close()
+	if pid := o.find("tcp", c.LocalAddr().(*net.TCPAddr).AddrPort(), c.RemoteAddr().(*net.TCPAddr).AddrPort()); pid != os.Getpid() {
+		t.Fatalf("owner %d, want %d", pid, os.Getpid())
+	}
+}
+
+// Asked one by one, descriptors give the same answer as their list.
+func TestHiddenDescriptors(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	f, err := l.(*net.TCPListener).File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	link, err := os.Readlink(procPath(os.Getpid(), "fd/"+strconv.Itoa(int(f.Fd()))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o owners
+	if !o.holdsHidden(os.Getpid(), link) {
+		t.Error("a socket of this process isn't found")
+	}
+	if o.holdsHidden(os.Getpid(), "socket:[1]") {
+		t.Error("found a socket that this process doesn't have")
 	}
 }

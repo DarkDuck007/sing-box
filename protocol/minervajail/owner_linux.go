@@ -2,6 +2,7 @@ package minervajail
 
 import (
 	"bytes"
+	"encoding/hex"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ import (
 
 // lookupKept: a flow is judged and then opened; both ask for its owner.
 const lookupKept = time.Second
+
+// maxHidden bounds the search in a program that doesn't show its descriptors.
+const maxHidden = 1 << 16
 
 type owners struct {
 	access sync.Mutex
@@ -110,7 +114,10 @@ func (o *owners) find(network string, source, destination netip.AddrPort) int {
 	}
 	inode, err := process.SocketInode(o.diag, network, source, destination)
 	if err != nil || inode == 0 {
-		return 0
+		// Its kernel modules can't always be loaded: after an update without a restart they are gone.
+		if inode = o.listed(network, source, destination); inode == 0 {
+			return 0
+		}
 	}
 	link := "socket:[" + strconv.Itoa(int(inode)) + "]"
 	for i, pid := range o.hot {
@@ -144,7 +151,7 @@ func (o *owners) holds(pid int, link string) bool {
 	dir := procPath(pid, "fd")
 	f, err := os.Open(dir)
 	if err != nil {
-		return false
+		return o.holdsHidden(pid, link)
 	}
 	defer f.Close()
 	names, _ := f.Readdirnames(-1)
@@ -154,6 +161,109 @@ func (o *owners) holds(pid int, link string) bool {
 		}
 	}
 	return false
+}
+
+// holdsHidden asks for the descriptors one by one. A program that switched off core dumps (PR_SET_DUMPABLE), or whose file
+// this user may not read, has its list closed. A program in the jail can still be asked: its user namespace is this user's.
+func (o *owners) holdsHidden(pid int, link string) bool {
+	status, err := os.ReadFile(procPath(pid, "status"))
+	if err != nil {
+		return false
+	}
+	_, rest, _ := strings.Cut(string(status), "\nFDSize:")
+	rest, _, _ = strings.Cut(rest, "\n")
+	size, _ := strconv.Atoi(strings.TrimSpace(rest))
+	pidfd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(pidfd)
+	for i := range min(size, maxHidden) {
+		fd, err := unix.PidfdGetfd(pidfd, i, 0)
+		if err == unix.EBADF {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		l, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+		_ = unix.Close(fd)
+		if err == nil && l == link {
+			return true
+		}
+	}
+	return false
+}
+
+// listed finds a socket's inode in the tables that /proc shows of the jail, without socket diagnostics.
+func (o *owners) listed(network string, source, destination netip.AddrPort) uint32 {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, entry := range slices.Backward(entries) {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if ns, err := os.Readlink(procPath(pid, "ns/net")); err != nil || ns != o.netns {
+			continue
+		}
+		// A program may use an IPv6 socket for IPv4: it is in the other table.
+		for _, table := range []string{network, network + "6"} {
+			data, err := os.ReadFile(procPath(pid, "net/"+table))
+			if err != nil {
+				continue
+			}
+			if inode := inodeIn(string(data), source, destination); inode != 0 {
+				return inode
+			}
+		}
+		return 0
+	}
+	return 0
+}
+
+// inodeIn reads a table such as /proc/net/tcp. A UDP socket that isn't connected has no destination there.
+func inodeIn(table string, source, destination netip.AddrPort) uint32 {
+	var bound uint32
+	for line := range strings.Lines(table) {
+		f := strings.Fields(line)
+		if len(f) < 10 {
+			continue
+		}
+		local, ok := procAddrPort(f[1])
+		if !ok || local.Port() != source.Port() {
+			continue
+		}
+		remote, ok := procAddrPort(f[2])
+		n, err := strconv.ParseUint(f[9], 10, 32)
+		if !ok || err != nil || n == 0 {
+			continue
+		}
+		if local == source && remote == destination {
+			return uint32(n)
+		}
+		if remote.Port() == 0 && f[3] == "07" && (local.Addr() == source.Addr() || local.Addr().IsUnspecified()) {
+			bound = uint32(n)
+		}
+	}
+	return bound
+}
+
+// procAddrPort reads "0100007F:1F90": 32-bit words in the machine's order, little-endian on all that Minerva runs on.
+func procAddrPort(s string) (netip.AddrPort, bool) {
+	host, port, _ := strings.Cut(s, ":")
+	p, err := strconv.ParseUint(port, 16, 16)
+	raw, err2 := hex.DecodeString(host)
+	if err != nil || err2 != nil || len(raw)%4 != 0 {
+		return netip.AddrPort{}, false
+	}
+	for i := 0; i < len(raw); i += 4 {
+		slices.Reverse(raw[i : i+4])
+	}
+	a, ok := netip.AddrFromSlice(raw)
+	return netip.AddrPortFrom(a.Unmap(), uint16(p)), ok
 }
 
 func (o *owners) close() {
