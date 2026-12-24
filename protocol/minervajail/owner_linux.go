@@ -340,5 +340,6 @@ func (j *jail) identify(metadata *adapter.InboundContext, network string, source
 		return unknown
 	}
 	metadata.Inbound = tag
+	j.inbound.windows.mark(metadata, w.profile)
 	return w.profile
 }

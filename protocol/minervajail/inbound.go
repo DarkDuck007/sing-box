@@ -46,6 +46,7 @@ type Inbound struct {
 	stack              string
 	udpTimeout         time.Duration
 	programs           *programList
+	windows            *windowList
 	profiles           map[string]string // profile → inbound tag
 	listener           *net.UnixListener
 
@@ -92,6 +93,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		stack:              stack,
 		udpTimeout:         udpTimeout,
 		programs:           &programList{path: options.BypassPrograms},
+		windows:            &windowList{path: options.Windows},
 		jails:              make(map[*jail]struct{}),
 	}, nil
 }

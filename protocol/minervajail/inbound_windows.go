@@ -92,11 +92,12 @@ type whose struct {
 	tag      string
 	jobs     string // the job objects' names after the session; the profile follows
 	programs *programList
+	windows  *windowList
 	profiles map[string]string // profile → inbound tag
 }
 
 func newWhose(tag string, options option.MinervaJailInboundOptions) (*whose, error) {
-	w := &whose{tag: tag, jobs: jobPrefix(options.Listen), programs: &programList{path: options.BypassPrograms}, profiles: make(map[string]string)}
+	w := &whose{tag: tag, jobs: jobPrefix(options.Listen), programs: &programList{path: options.BypassPrograms}, windows: &windowList{path: options.Windows}, profiles: make(map[string]string)}
 	for _, p := range options.Profiles {
 		if !jailIDPattern.MatchString(p) {
 			return nil, E.New("invalid profile ", p)
@@ -165,6 +166,7 @@ func (w *whose) process(pid uint32, metadata *adapter.InboundContext) {
 		closeHandle(job)
 		if in {
 			metadata.Inbound = tag
+			w.windows.mark(metadata, profile)
 			return
 		}
 	}

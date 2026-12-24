@@ -29,4 +29,7 @@ type MinervaJailInboundOptions struct {
 	// BypassPrograms is a file of absolute paths, one a line, read again when it changes. Connections of these programs,
 	// and of what they start, carry the user name "bypass", for rules with auth_user.
 	BypassPrograms string `json:"bypass_programs,omitempty"`
+	// Windows is a file of "<profile> <unix time>" lines, read again when it changes: until then the profile's connections carry
+	// the user name "window", unless it is "bypass" already.
+	Windows string `json:"windows,omitempty"`
 }
