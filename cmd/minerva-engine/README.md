@@ -20,7 +20,7 @@ This is a Go module of its own, so that merges from sing-box don't touch the ver
 the commit, the version and Go's version. With those the same files come out:
 
 ```sh
-git checkout <commit> && VERSION=<version> SKIP_TESTS=1 ./build.sh
+git checkout <commit> && ENGINE_VERSION=<version> SKIP_TESTS=1 ./build.sh
 ```
 
 ## Licence
