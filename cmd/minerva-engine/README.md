@@ -17,7 +17,11 @@ OUT=/some/folder SKIP_TESTS=1 ./build.sh
 ```
 
 This is a Go module of its own, so that merges from sing-box don't touch the versions it is built from. Minerva's packages are built with this script; `SOURCES.txt` in a package names
-the commit.
+the commit, the version and Go's version. With those the same files come out:
+
+```sh
+git checkout <commit> && VERSION=<version> SKIP_TESTS=1 ./build.sh
+```
 
 ## Licence
 
